@@ -76,6 +76,10 @@ func (r *relay) Publish(ctx context.Context, id, name, mid, offer string) (strin
 			if err != nil {
 				return
 			}
+			// The loopback peers negotiated their header extensions independently.
+			// Test forwarding of the payload without carrying publisher extension IDs.
+			pkt.Extension = false
+			pkt.Extensions = nil
 			_ = track.WriteRTP(pkt)
 		}
 	})
@@ -174,7 +178,15 @@ func TestTwoBrowserMedia(t *testing.T) {
 			desktops[session.User].ServeHTTP(w, r)
 		})
 	}
-	dist := "../../../frontend/dist"
+	dist := os.Getenv("WHITERUN_SFU_TEST_DIST")
+	if dist == "" {
+		dist = "../../../frontend/dist"
+	}
+	playback := os.Getenv("WHITERUN_SFU_TEST_PLAYBACK")
+	legacy := os.Getenv("WHITERUN_SFU_TEST_LEGACY") == "1"
+	if playback != "" && (mode != "loopback" || links != nil || expiry) {
+		t.Fatal("playback benchmark is video-only loopback")
+	}
 	if _, err := os.Stat(filepath.Join(dist, "index.html")); err != nil {
 		t.Fatal("build the frontend before running the browser test")
 	}
@@ -204,7 +216,7 @@ func TestTwoBrowserMedia(t *testing.T) {
 			cmd.Env = append(cmd.Env, name+"="+v)
 		}
 	}
-	data, _ := json.Marshal(map[string]any{"origin": server.URL, "cookies": cookies, "ref": fixture.ref, "hosted": mode == "cloudflare", "withAudio": links != nil, "browserTag": browserTag, "expiry": expiry})
+	data, _ := json.Marshal(map[string]any{"origin": server.URL, "cookies": cookies, "ref": fixture.ref, "hosted": mode == "cloudflare", "withAudio": links != nil, "browserTag": browserTag, "expiry": expiry, "playback": playback, "legacy": legacy})
 	cmd.Stdin = strings.NewReader(string(data))
 	stream, err := cmd.StdoutPipe()
 	if err != nil {
@@ -227,6 +239,8 @@ func TestTwoBrowserMedia(t *testing.T) {
 		} else if expiry && line == "expire-video-grants" {
 			offset.Store(int64(10 * time.Hour))
 			switched = true
+		} else if strings.HasPrefix(line, "Pacing ") {
+			t.Log(line)
 		} else if line == "switch-publisher-channel" {
 			fixture.voice(t, "33", "23")
 			switched = true

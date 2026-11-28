@@ -19,6 +19,7 @@ import (
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
 	if len(os.Args) == 3 && os.Args[1] == "sfu-watchdog" {
 		if cloudsfu.WatchController(os.Args[2]) != nil {
 			os.Exit(1)
@@ -39,7 +40,7 @@ func main() {
 	}
 	cfg, err := config.Load()
 	if err != nil {
-		logger.Error("invalid configuration", "error", err)
+		logger.Error("controller_health", "code", "config_invalid")
 		os.Exit(1)
 	}
 	mux := http.NewServeMux()
@@ -47,26 +48,26 @@ func main() {
 	api := rooms.New(rooms.Config{APIKey: cfg.APIKey, APISecret: cfg.APISecret, AdminKey: cfg.AdminKey, LocalPlayerKey: cfg.LocalPlayerKey, HTTPURL: cfg.LiveKitURL, WSURL: cfg.WSURL, AppOrigin: cfg.AppOrigin})
 	dc, err := discord.Load(cfg.AppOrigin, cfg.APIKey, cfg.APISecret, cfg.LocalPlayerKey)
 	if err != nil {
-		logger.Error("invalid Discord configuration", "error", err)
+		logger.Error("controller_health", "code", "discord_config_invalid")
 		os.Exit(1)
 	}
 	prototype, err := cloudsfu.PrototypeEnabled(cfg.Addr, dc != nil && dc.Fixture)
 	if err != nil {
-		logger.Error("invalid media profile", "error", err)
+		logger.Error("controller_health", "code", "media_profile_invalid")
 		os.Exit(1)
 	}
 	var watchdogDone <-chan struct{}
 	if prototype {
 		media, err := cloudsfu.FromEnvironment()
 		if err != nil {
-			logger.Error("invalid SFU configuration", "error", err)
+			logger.Error("controller_health", "code", "sfu_config_invalid")
 			os.Exit(1)
 		}
 		recovery, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		guard, err := cloudsfu.StartGuard(recovery, os.Getenv("SCREEN_SHARE_SFU_STATE_DIR"), media)
 		cancel()
 		if err != nil {
-			logger.Error("cannot establish durable SFU ownership", "error", err)
+			logger.Error("controller_health", "code", "sfu_ownership_unavailable")
 			os.Exit(1)
 		}
 		defer guard.Stop()
@@ -100,15 +101,15 @@ func main() {
 	}
 	failures := make(chan error, 1)
 	go func() { failures <- server.ListenAndServe() }()
-	logger.Info("server starting", "address", cfg.Addr)
+	logger.Info("controller_health", "code", "starting")
 	select {
 	case err := <-failures:
 		if !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("server failed", "error", err)
+			logger.Error("controller_health", "code", "listen_failed")
 			os.Exit(1)
 		}
 	case <-watchdogDone:
-		logger.Error("SFU watchdog exited; closing controller")
+		logger.Error("controller_health", "code", "sfu_watchdog_exited")
 		server.Close()
 		stopMonitor()
 		<-monitorDone
@@ -121,10 +122,10 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), drain)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
-			logger.Error("shutdown failed", "error", err)
+			logger.Error("controller_health", "code", "shutdown_failed")
 		}
 		stopMonitor()
 		<-monitorDone
-		logger.Info("server stopped")
+		logger.Info("controller_health", "code", "stopped")
 	}
 }

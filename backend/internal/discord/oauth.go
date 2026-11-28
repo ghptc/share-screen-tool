@@ -327,7 +327,7 @@ func (o *OAuth) RenewIdentity(ctx context.Context, s Session) int {
 		o.Revoke(s.ID)
 	}
 	reason := map[int]string{200: "identity_renewed", 503: "identity_unavailable", 403: "identity_revoked"}[status]
-	slog.Info("room_identity", "session_correlation", s.Correlation, "reason", reason, "status", status)
+	slog.Info("room_identity", "session_correlation", s.Correlation, "code", reason, "status", status)
 	if status == 503 {
 		return p.duringOutage(now)
 	}
@@ -387,6 +387,8 @@ func (o *OAuth) callback(w http.ResponseWriter, r *http.Request) {
 	session := Session{ID: id, User: user.ID, DisplayName: name, Avatar: avatar, Until: now.Add(time.Hour)}
 	if o.roomLogin {
 		session.Correlation = rand.Text()
+		w.Header().Set("X-Session-Correlation", session.Correlation)
+		slog.Info("room_identity", "code", "authenticated", "status", 303, "session_correlation", session.Correlation)
 		session.proof = &identityProof{}
 		session.proof.install(tokens, requestedAt)
 		session.proof.verified(now)

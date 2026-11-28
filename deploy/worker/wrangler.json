@@ -4,7 +4,11 @@
   "compatibility_date": "2026-11-22",
   "workers_dev": false,
   "preview_urls": false,
-  "observability": { "enabled": false },
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false, "head_sampling_rate": 1 },
+    "traces": { "enabled": false }
+  },
   "assets": {
     "directory": "../../dist/screen-share-player",
     "binding": "ASSETS",

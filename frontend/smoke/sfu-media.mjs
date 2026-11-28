@@ -3,17 +3,28 @@
 import { chromium, firefox } from 'playwright'
 import { readFileSync } from 'node:fs'
 
-const { origin, ref, cookies, hosted, withAudio, browserTag, expiry } = JSON.parse(readFileSync(0, 'utf8'))
+const { origin, ref, cookies, hosted, withAudio, browserTag, expiry, playback, legacy } = JSON.parse(readFileSync(0, 'utf8'))
 const engine = process.env.E2E_BROWSER === 'firefox' ? firefox : chromium
 const browsers = []
 let stage = 'launch'
 
 async function measure(page, i) {
   const deadline = Date.now() + 16000
+  let last
   while (Date.now() < deadline) {
-    const result = await page.evaluate(async (i) => {
+    const result = await page.evaluate(async ({ i, fullHD }) => {
       const video = document.querySelector('[aria-label="Remote screen"] video')
-      if (video?.videoWidth !== 320 || video.videoHeight !== 180) return
+      if (!video?.videoWidth || (!fullHD && (video.videoWidth !== 320 || video.videoHeight !== 180))) {
+        if (!fullHD) return { resolution: [video?.videoWidth, video?.videoHeight] }
+        const peers = await Promise.all(window.testPeers.map(async pc => {
+          const rows = [...(await pc.getStats()).values()]
+          const sent = rows.find(s => s.type === 'outbound-rtp')
+          const received = rows.find(s => s.type === 'inbound-rtp')
+          return { state: pc.connectionState, encoded: sent?.framesEncoded, sent: sent?.packetsSent,
+            bytes: received?.bytesReceived, decoded: received?.framesDecoded }
+        }))
+        return { resolution: [video?.videoWidth, video?.videoHeight], peers }
+      }
       const pc = window.testPeers.find(
         (p) =>
           p.connectionState === 'connected' &&
@@ -25,22 +36,78 @@ async function measure(page, i) {
       const v = Array.from((await pc.getStats()).values()).find(
         (s) => s.type === 'inbound-rtp' && s.kind === 'video',
       )
-      if (!(v?.framesDecoded >= 12) || !v.bytesReceived) return
+      if (!(v?.framesDecoded >= 12) || !v.bytesReceived) return { decoded: v?.framesDecoded, bytes: v?.bytesReceived, width: video.videoWidth }
       const probe = document.createElement('canvas').getContext('2d')
       probe.drawImage(video, 0, 0, 1, 1)
       const [r, , b] = probe.getImageData(0, 0, 1, 1).data
-      if (i ? r - b < 100 : b - r < 100) return
+      if (i ? r - b < 100 : b - r < 100) return { colors: [r, b], decoded: v.framesDecoded }
       return {
         frames: v.framesDecoded,
         bytes: v.bytesReceived,
         width: video.videoWidth,
         height: video.videoHeight,
       }
-    }, i)
-    if (result) return result
+    }, { i, fullHD: playback === '1080' })
+    if (result?.frames) return result
+    last = result
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
-  throw Error('Remote playback timed out')
+  throw Error('Remote playback timed out ' + JSON.stringify(last))
+}
+
+async function measurePlayback(page) {
+  return page.evaluate(async (clockMarker) => {
+    const video = document.querySelector('[aria-label="Remote screen"] video')
+    const peers = window.testPeers.filter(pc => pc.connectionState === 'connected')
+    async function snapshot() {
+      const stats = (await Promise.all(peers.map(pc => pc.getStats()))).flatMap(report => Array.from(report.values()))
+      const row = type => stats.find(stat => stat.type === type && stat.kind === 'video')
+      const sent = row('outbound-rtp'), received = row('inbound-rtp')
+      const source = stats.find(stat => stat.id === sent?.mediaSourceId)
+      const codec = stats.find(stat => stat.id === sent?.codecId)
+      const q = video.getVideoPlaybackQuality()
+      return { time: performance.now(), captured: source?.frames, encoded: sent?.framesEncoded,
+        sent: sent?.framesSent, received: received?.framesReceived, decoded: received?.framesDecoded,
+        displayed: q.totalVideoFrames - q.droppedVideoFrames, drops: q.droppedVideoFrames,
+        freezes: received?.freezeCount, encodeTime: sent?.totalEncodeTime, decodeTime: received?.totalDecodeTime,
+        kb: received?.bytesReceived * 8 / 1000, codec: codec?.mimeType, encoder: sent?.encoderImplementation,
+        encodedSize: [sent?.frameWidth, sent?.frameHeight], displayedSize: [video.videoWidth, video.videoHeight] }
+    }
+    const before = await snapshot()
+    const gaps = [], latencies = [], markerLatencies = []
+    const marker = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
+    let previous, callback
+    const frame = (_, metadata) => {
+      if (previous !== undefined) gaps.push(metadata.expectedDisplayTime - previous)
+      previous = metadata.expectedDisplayTime
+      if (clockMarker && video.videoWidth === 320 && video.videoHeight === 180) {
+        marker.drawImage(video, 0, 164, 128, 16, 0, 0, 128, 16)
+        const pixels = marker.getImageData(0, 8, 128, 1).data
+        let stamp = 0
+        for (let bit = 0; bit < 16; bit++) if (pixels[(bit * 8 + 4) * 4] > 128) stamp |= 1 << bit
+        const elapsed = (Math.round(performance.timeOrigin + metadata.expectedDisplayTime) - stamp) & 0xffff
+        if (elapsed < 10000) markerLatencies.push(elapsed)
+      }
+      if (metadata.captureTime !== undefined) latencies.push(metadata.expectedDisplayTime - metadata.captureTime)
+      callback = video.requestVideoFrameCallback(frame)
+    }
+    callback = video.requestVideoFrameCallback?.(frame)
+    await new Promise(resolve => setTimeout(resolve, 12000))
+    if (callback !== undefined) video.cancelVideoFrameCallback(callback)
+    const after = await snapshot()
+    const delta = name => before[name] === undefined || after[name] === undefined ? undefined : after[name] - before[name]
+    const seconds = (after.time - before.time) / 1000
+    const p95 = values => [...values].sort((a, b) => a - b)[Math.floor(.95 * (values.length - 1))]
+    return {
+      fps: Object.fromEntries(['captured', 'encoded', 'sent', 'received', 'decoded', 'displayed'].flatMap(name =>
+        delta(name) === undefined ? [] : [[name, Math.round(delta(name) / seconds * 100) / 100]])),
+      encodeMs: 1000 * delta('encodeTime') / delta('encoded'),
+      decodeMs: 1000 * delta('decodeTime') / delta('decoded'),
+      kbps: delta('kb') / seconds, drops: delta('drops'), freezes: delta('freezes'),
+      p95VideoGapMs: p95(gaps), estimatedCaptureToDisplayMs: p95(latencies), markerToDisplayMs: p95(markerLatencies), markerSamples: markerLatencies.length,
+      codec: after.codec, encoder: after.encoder, encodedSize: after.encodedSize, displayedSize: after.displayedSize,
+    }
+  }, playback === '320')
 }
 
 async function measureAudio(page, listener) {
@@ -143,6 +210,7 @@ try {
       const browser = await engine.launch({
         headless: true,
         chromiumSandbox: true,
+        ...(playback && engine.name() === 'chromium' && { args: ['--disable-background-timer-throttling', '--disable-renderer-backgrounding'] }),
         ...(withAudio && {
           ignoreDefaultArgs: ['--mute-audio'],
           env: { ...process.env, PULSE_PROP: 'whiterun.test=' + browserTag + '-' + i },
@@ -154,7 +222,7 @@ try {
         { name: '__Host-wl-session', value, url: origin, secure: true, httpOnly: true, sameSite: 'Strict' },
       ])
       await ctx.addInitScript(
-        ({ i, hosted, withAudio }) => {
+        ({ i, hosted, withAudio, fullHD, clockMarker }) => {
           localStorage.setItem('whiterun.gameAudio.enabled', withAudio ? 'on' : 'off')
           window.captureCount = 0
           window.testPeers = []
@@ -167,7 +235,7 @@ try {
             addTransceiver(track, options) {
               const t = super.addTransceiver(track, {
                 ...options,
-                sendEncodings: [{ maxBitrate: 160000, maxFramerate: 10 }],
+                sendEncodings: [fullHD ? { maxFramerate: 60 } : { maxBitrate: 160000, maxFramerate: 10 }],
               })
               t.setCodecPreferences(
                 RTCRtpSender.getCapabilities('video').codecs.filter(
@@ -182,23 +250,41 @@ try {
               throw Error('Unexpected capture constraints')
             window.captureCount++
             const canvas = document.createElement('canvas')
-            canvas.width = 320
-            canvas.height = 180
+            canvas.width = fullHD ? 1920 : 320
+            canvas.height = fullHD ? 1080 : 180
             const ctx = canvas.getContext('2d')
+            const background = document.createElement('canvas')
+            background.width = canvas.width
+            background.height = canvas.height
+            const bg = background.getContext('2d')
+            bg.fillStyle = i ? '#2020ec' : '#ec2020'
+            bg.fillRect(0, 0, canvas.width, canvas.height)
+            if (fullHD) {
+              bg.fillStyle = 'white'
+              bg.font = '22px monospace'
+              for (let line = 0; line < 36; line++)
+                bg.fillText('Screen Share text and moving content 0123456789 '.repeat(3), 28, 220 + line * 23)
+            }
             let frame = 0
             const paint = () => {
-              ctx.fillStyle = i ? '#2020ec' : '#ec2020'
-              ctx.fillRect(0, 0, 320, 180)
+              ctx.drawImage(background, 0, 0)
               ctx.fillStyle = 'white'
-              ctx.fillRect(frame++ % 200, 10, 8, 8)
+              ctx.fillRect(frame++ % (fullHD ? 1850 : 200), 12, fullHD ? 64 : 8, fullHD ? 128 : 8)
+              if (clockMarker) {
+                const stamp = Date.now() & 0xffff
+                for (let bit = 0; bit < 16; bit++) {
+                  ctx.fillStyle = stamp & (1 << bit) ? '#fff' : '#000'
+                  ctx.fillRect(bit * 8, 164, 8, 16)
+                }
+              }
             }
             paint()
-            setInterval(paint, 100)
-            window.testCapture = canvas.captureStream(10)
+            setInterval(paint, fullHD ? 16 : 100)
+            window.testCapture = canvas.captureStream(fullHD ? 60 : 10)
             return window.testCapture
           }
         },
-        { i, hosted, withAudio },
+        { i, hosted, withAudio, fullHD: playback === '1080', clockMarker: playback === '320' },
       )
       const page = await ctx.newPage()
       await page.addInitScript(() => {
@@ -224,18 +310,38 @@ try {
   await Promise.all(pages.map((p) => p.getByRole('button', { name: 'Share my screen' }).click()))
   stage = 'remote playback'
   const results = await Promise.all(pages.map(measure))
+  let pacing
+  if (playback) {
+    stage = 'loopback pacing'
+    pacing = await Promise.all(pages.map(measurePlayback))
+    console.log('Pacing ' + JSON.stringify(pacing))
+    if (playback === '320' && !pacing.every(result => result.fps.displayed >= 7 && result.p95VideoGapMs <= 350 &&
+      result.markerSamples >= 50 && result.markerToDisplayMs <= 1200 && (result.freezes ?? 0) <= 2))
+      throw Error('Loopback pacing or latency exceeded fixture limits')
+  }
   if (!withAudio && !expiry) {
     stage = 'live publishing quality'
     const page = pages[0]
     await page.getByRole('button', { name: 'Quality', exact: true }).click()
-    const fps = page.getByLabel('Publish FPS')
-    if (await fps.inputValue() !== '60' || await page.getByLabel('Publish resolution').inputValue() !== '0')
-      throw Error('Native quality default changed')
-    for (const target of [30, 60]) {
-      await fps.selectOption(String(target))
-      await page.waitForFunction(n => window.testPeers.some(pc => pc.getSenders().some(
-        s => s.track?.kind === 'video' && s.getParameters().encodings[0]?.maxFramerate === n
-      )), target, { timeout: 5000 })
+    if (legacy) {
+      const fps = page.getByLabel('Publish FPS')
+      if (await fps.inputValue() !== '60' || await page.getByLabel('Publish resolution').inputValue() !== '0')
+        throw Error('Native quality default changed')
+    } else {
+      const profile = page.getByLabel('Playback quality')
+      if (await profile.inputValue() !== 'smooth') throw Error('Smooth is not the default')
+      const before = await page.evaluate(() => window.testPeers.length)
+      await profile.selectOption('high')
+      await page.waitForFunction(() => {
+        const track = window.testCapture.getVideoTracks()[0]
+        return !('contentHint' in track) || track.contentHint === 'detail'
+      })
+      await profile.selectOption('smooth')
+      await page.waitForFunction(() => {
+        const track = window.testCapture.getVideoTracks()[0]
+        return !('contentHint' in track) || track.contentHint === ''
+      })
+      if (await page.evaluate(() => window.testPeers.length) !== before) throw Error('Quality reopened a peer')
     }
     if (await page.evaluate(() => window.captureCount !== 1)) throw Error('Quality reopened capture')
     await page.getByRole('button', { name: 'Quality', exact: true }).click()
@@ -324,6 +430,7 @@ try {
         audioToggle: withAudio,
         browser: engine.name(),
         received: results,
+        pacing,
         explicitStop: true,
         voiceDeparture: true,
       }),
@@ -331,8 +438,7 @@ try {
   }
 } catch (error) {
   console.log(
-    'Failure during ' +
-      stage +
+    'Failure during ' + stage + (['launch', 'remote playback'].includes(stage) ? ' ' + String(error.message).split('\n')[0] : '') +
       (String(error.message).startsWith('audio measurement ') ? ' ' + error.message : ''),
   )
   process.exitCode = 1

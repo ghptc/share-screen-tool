@@ -3,8 +3,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,20 +21,25 @@ import (
 )
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	fatal := func(code string) {
+		slog.Error("bot_health", "code", code)
+		os.Exit(1)
+	}
 	if err := config.ApplyLegacyEnvironment("ENV"); err != nil {
-		log.Fatal(err)
+		fatal("configuration_invalid")
 	}
 	if !discord.PrivateProfile() {
-		log.Fatal("real Discord bot requires SCREEN_SHARE_ENV=production and DISCORD_MODE=discord")
+		fatal("profile_invalid")
 	}
 	dir, err := discord.NewDirectory(os.Getenv("DISCORD_ROOM_KEY"), os.Getenv("DISCORD_CHANNELS"))
 	if err != nil {
-		log.Fatal(err)
+		fatal("configuration_invalid")
 	}
 	token, key, origin := os.Getenv("DISCORD_BOT_TOKEN"), os.Getenv("DISCORD_VOICE_KEY"), os.Getenv("APP_ORIGIN")
 	u, err := url.Parse(origin)
 	if len(key) < 32 || !discord.IndependentCredentials(token, key, os.Getenv("DISCORD_ROOM_KEY")) || err != nil || u.Host == "" || u.User != nil || u.Scheme != "https" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		log.Fatal("configure bot credential, private voice key and HTTPS player origin")
+		fatal("credentials_or_origin_invalid")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -59,7 +65,7 @@ func main() {
 	server := http.Server{Addr: addr, Handler: discord.VoiceHandler(key, lookup), ReadTimeout: 4 * time.Second, WriteTimeout: 4 * time.Second, ReadHeaderTimeout: 3 * time.Second}
 	go func() {
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Print("voice listener failed")
+			slog.Error("bot_health", "code", "voice_listener_failed")
 			stop()
 		}
 	}()
@@ -67,13 +73,14 @@ func main() {
 	for ctx.Err() == nil {
 		s, err := dg.New("Bot " + token)
 		if err != nil {
-			log.Fatal("invalid bot configuration")
+			fatal("gateway_configuration_invalid")
 		}
 		s.Identify.Intents = dg.IntentsGuilds | dg.IntentsGuildVoiceStates
 		// SDK diagnostics can include raw interaction payloads. Report failures
 		// here without the provider's payload, request URL or credentials.
 		s.LogLevel = -1
 		gateway := new(discord.Gateway)
+		gatewayID := rand.Text()
 		s.SyncEvents = true
 		s.ShouldReconnectOnError = false
 		s.StateEnabled = false
@@ -83,6 +90,7 @@ func main() {
 		failed := func() { once.Do(func() { gateway.Offline(); close(invalid) }) }
 		s.AddHandler(func(_ *dg.Session, _ *dg.Disconnect) {
 			gateway.Suspend()
+			slog.Info("discord_gateway", "code", "disconnected", "gateway", gatewayID)
 			select {
 			case disconnected <- struct{}{}:
 			default:
@@ -90,6 +98,7 @@ func main() {
 		})
 		s.AddHandler(func(s *dg.Session, e *dg.Event) {
 			if !gateway.Observe(e) {
+				slog.Warn("discord_gateway", "code", "session_invalid", "gateway", gatewayID)
 				failed()
 				return
 			}
@@ -100,7 +109,7 @@ func main() {
 						return
 					}
 					if err := s.InteractionRespond(cmd.Interaction, reply); err != nil {
-						log.Print("command response failed")
+						slog.Warn("discord_command", "code", "response_failed")
 					}
 				}()
 			}
@@ -115,12 +124,13 @@ func main() {
 		for ctx.Err() == nil {
 			if err = s.Open(); err == nil {
 				failedOpens = 0
+				slog.Info("discord_gateway", "code", "connected", "gateway", gatewayID)
 				if !registered {
 					app, err := s.User("@me")
 					if err == nil {
 						for _, g := range dir.Guilds() {
 							if _, e := s.ApplicationCommandCreate(app.ID, g, &dg.ApplicationCommand{Name: "live", Description: "Watch or share in your current voice channel"}); e != nil {
-								log.Print("guild command registration failed")
+								slog.Warn("discord_command", "code", "registration_failed")
 							}
 						}
 						registered = true
@@ -135,7 +145,7 @@ func main() {
 				}
 				delay = time.Second
 			} else {
-				log.Print("Discord Gateway connection failed")
+				slog.Warn("discord_gateway", "code", "open_failed", "gateway", gatewayID)
 				failedOpens++
 				if failedOpens >= 3 {
 					break connection

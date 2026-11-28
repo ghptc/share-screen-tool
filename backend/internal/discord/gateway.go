@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"log/slog"
 	"net/http"
+	"regexp"
 	"sync"
 	"time"
 
@@ -155,6 +157,9 @@ func AuthorizedService(key, supplied string) bool {
 	a, b := sha256.Sum256([]byte("Bearer "+key)), sha256.Sum256([]byte(supplied))
 	return len(key) >= 32 && subtle.ConstantTimeCompare(a[:], b[:]) == 1
 }
+
+var voiceTrace = regexp.MustCompile(`^[A-Z2-7]{26}$`)
+
 func VoiceHandler(key string, lookup func(string, string) (Presence, bool)) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /voice", func(w http.ResponseWriter, r *http.Request) {
@@ -169,6 +174,16 @@ func VoiceHandler(key string, lookup func(string, string) (Presence, bool)) http
 			return
 		}
 		p, known := lookup(q.Guild, q.User)
+		trace := r.Header.Get("X-Voice-Correlation")
+		if voiceTrace.MatchString(trace) {
+			code := "member_present"
+			if !known {
+				code = "gateway_unavailable"
+			} else if p.Channel == "" {
+				code = "member_absent"
+			}
+			slog.Info("discord_voice_proof", "code", code, "voice_correlation", trace)
+		}
 		if !known {
 			http.Error(w, "Voice authority unavailable", 503)
 			return

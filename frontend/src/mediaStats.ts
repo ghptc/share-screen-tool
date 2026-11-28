@@ -10,6 +10,8 @@ export type MediaStat = RTCStats & {
   keyFramesEncoded?: number; keyFramesDecoded?: number; totalEncodeTime?: number
   totalSamplesReceived?: number; concealedSamples?: number; jitterBufferDelay?: number; jitterBufferEmittedCount?: number
   jitter?: number; targetBitrate?: number; availableOutgoingBitrate?: number; totalAudioEnergy?: number
+  totalPacketSendDelay?: number; totalFreezesDuration?: number
+  qualityLimitationDurations?: { cpu?: number; bandwidth?: number }
   localId?: string; remoteId?: string; fractionLost?: number; roundTripTime?: number
   selectedCandidatePairId?: string; currentRoundTripTime?: number; state?: string; dtlsState?: string
 }
@@ -22,6 +24,7 @@ export type MediaMetrics = {
   packetsPerSecond?: number; audioEnergyDelta?: number
   keyFrames?: number; encodeMs?: number; jitterBufferMs?: number; receivedSamples?: number; concealedSamples?: number
   meanQp?: number; frameIntervalDeviationMs?: number; powerEfficient?: boolean; decoder?: string; decodeMs?: number
+  sendDelayMs?: number; freezeMs?: number; cpuMs?: number; bandwidthMs?: number
   layers: number
 }
 export function sampleReport(report: RTCStatsReport): StatsSample {
@@ -94,7 +97,14 @@ export function measureMedia(current: StatsSample, previous: StatsSample | undef
   const bufferDelay = best && delta(best, 'jitterBufferDelay')
   const qp = best && delta(best, 'qpSum')
   const frameCount = local ? encoded : decoded
-  return { direction, meanQp: frameCount && finite(qp) ? qp / frameCount : undefined, decoder: best?.decoderImplementation,
+  const sent = best && delta(best, 'packetsSent')
+  const sendDelay = best && delta(best, 'totalPacketSendDelay')
+  return { direction,
+    sendDelayMs: sent && finite(sendDelay) ? 1000 * sendDelay / sent : undefined,
+    freezeMs: best?.totalFreezesDuration === undefined ? undefined : 1000 * best.totalFreezesDuration,
+    cpuMs: best?.qualityLimitationDurations?.cpu === undefined ? undefined : 1000 * best.qualityLimitationDurations.cpu,
+    bandwidthMs: best?.qualityLimitationDurations?.bandwidth === undefined ? undefined : 1000 * best.qualityLimitationDurations.bandwidth,
+    meanQp: frameCount && finite(qp) ? qp / frameCount : undefined, decoder: best?.decoderImplementation,
     powerEfficient: local ? best?.powerEfficientEncoder : best?.powerEfficientDecoder,
     decodeMs: decoded && finite(decodeTime) ? 1000 * decodeTime / decoded : undefined,
     keyFrames: local ? best?.keyFramesEncoded : best?.keyFramesDecoded,

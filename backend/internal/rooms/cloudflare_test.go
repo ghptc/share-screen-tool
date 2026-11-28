@@ -435,6 +435,13 @@ func TestBrowserDisplayAudioFollowsOwnedScreen(t *testing.T) {
 	offer := cfInput{Mid: "0", Screen: screen, SDP: audio}
 	post(alice, "publish", offer, 404) // Parent still negotiating.
 	post(alice, "ready", cfInput{Handle: screen}, 200)
+	status := cfInput{Handle: screen, AudioStatus: "audio_scope_window"}
+	post(bob, "audio-status", status, 404)
+	post(alice, "audio-status", cfInput{Handle: screen, AudioStatus: "arbitrary source label"}, 400)
+	post(alice, "audio-status", status, 200)
+	if reasons := post(bob, "state", cfInput{}, 200)["audioStatus"].(map[string]any); reasons[screen] != status.AudioStatus {
+		t.Fatalf("viewer missing publisher audio availability: %v", reasons)
+	}
 	post(bob, "publish", offer, 404)
 	post(alice, "publish", cfInput{Mid: "0", SDP: audio}, 400)
 	post(alice, "publish", cfInput{Mid: "0", Screen: screen, SDP: video}, 400)

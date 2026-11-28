@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -261,17 +262,34 @@ func (a *API) leaseNative(w http.ResponseWriter, r *http.Request) {
 	s.Expires = a.now().Add(10 * time.Second)
 	a.nativeMu.Unlock()
 	if g := a.prototype; g != nil {
+		var advertised, ref string
 		g.mu.Lock()
 		for _, t := range g.tracks {
 			if t.helper == copy.ID && !t.closing {
 				if !t.ready && strings.HasSuffix(r.URL.Path, "/ready") {
 					t.ready = true
+					advertised, ref = t.handle, t.room
+					if screen := g.tracks[t.screen]; screen != nil {
+						screen.audioStatus = "audio_published"
+					}
 					g.changedLocked()
 				}
 				t.seen = a.now()
 			}
 		}
 		g.mu.Unlock()
+		if advertised != "" {
+			a.discord.mu.Lock()
+			grant := a.discord.active[copy.Owner.Identity]
+			a.discord.mu.Unlock()
+			w.Header().Set("X-Session-Correlation", grant.correlation)
+			a.diagnosticRoom(w, ref)
+			media := g.controlFor("diagnostic-media:" + advertised)
+			w.Header().Set("X-Diagnostic-Media", media)
+			slog.Info("sfu_native_audio", "code", "ready", "session_correlation", grant.correlation,
+				"room", w.Header().Get("X-Diagnostic-Room"), "peer", copy.Owner.Identity, "media", media,
+				"request", diagnosticHeader(r, "X-Diagnostic-Request"))
+		}
 	}
 	write(w, 200, map[string]bool{"active": true})
 }

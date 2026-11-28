@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/ghptc/whiterun-live/backend/internal/cloudsfu"
 	"github.com/pion/sdp/v3"
+	"golang.org/x/time/rate"
 )
 
 // Each handle owns exactly one provider session and one media transceiver.
@@ -25,21 +27,24 @@ type cfTrack struct {
 	publisherKey                           string // public room-scoped roster key for a screen
 	screen, helper                         string // parent screen and native lease for an audio publication
 	audio                                  bool
+	audioStatus                            string
 	session, mid                           string // guarded by operation
 	until, seen                            time.Time
 	ready, closing, answered               bool // guarded by registry mutex
 }
 type cfRegistry struct {
-	controlKey string
-	mu         sync.Mutex
-	tracks     map[string]*cfTrack
-	change     chan struct{}
-	waiting    map[string]bool
-	media      cloudsfu.Media
+	controlKey         string
+	mu                 sync.Mutex
+	tracks             map[string]*cfTrack
+	change             chan struct{}
+	waiting            map[string]bool
+	media              cloudsfu.Media
+	diagnostics        chan diagnosticBatch
+	diagnosticRequests *rate.Limiter
 }
 
 func (a *API) EnableCloudflarePrototype(media cloudsfu.Media) {
-	a.prototype = &cfRegistry{controlKey: randomID(32), tracks: map[string]*cfTrack{}, change: make(chan struct{}), waiting: map[string]bool{}, media: media}
+	a.prototype = &cfRegistry{controlKey: randomID(32), tracks: map[string]*cfTrack{}, change: make(chan struct{}), waiting: map[string]bool{}, media: media, diagnostics: diagnosticsQueue(), diagnosticRequests: rate.NewLimiter(40, 80)}
 }
 
 // Reproduce the original join response on a retry without storing the bearer.
@@ -50,6 +55,7 @@ func (g *cfRegistry) controlFor(peer string) string {
 }
 
 type cfInput struct {
+	AudioStatus string   `json:"audioStatus,omitempty"`
 	IdleWait    bool     `json:"idleWait,omitempty"`
 	Version     string   `json:"version,omitempty"`
 	Handles     []string `json:"handles,omitempty"`
@@ -59,6 +65,8 @@ type cfInput struct {
 	Mid         string   `json:"mid"`
 	SDP         string   `json:"sdp"`
 }
+
+const audioStatuses = "audio_off audio_connecting audio_scope_unknown audio_scope_window audio_ended audio_no_window audio_no_monitor audio_no_tab audio_no_track audio_browser_unsupported audio_helper_pending audio_helper_unavailable audio_helper_failed audio_publish_failed audio_published"
 
 var midID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
@@ -174,6 +182,7 @@ func (g *cfRegistry) reserve(b roomAccess, id string, in cfInput, now time.Time,
 	t := &cfTrack{handle: randomID(18), room: b.ref, owner: id, user: b.user, publication: source, seen: now, until: b.until}
 	if parent != "" {
 		t.screen = parent
+		t.publisherKey = g.tracks[parent].publisherKey
 		if helper != nil {
 			t.helper = helper.ID
 		}
@@ -197,6 +206,11 @@ func (g *cfRegistry) retireLocked(t *cfTrack) {
 		return
 	}
 	t.closing = true
+	if t.audio && t.publication == "" && t.ready {
+		if screen := g.tracks[t.screen]; screen != nil && !screen.closing && screen.audioStatus == "audio_published" {
+			screen.audioStatus = "audio_ended"
+		}
+	}
 	g.changedLocked()
 	if t.publication == "" {
 		for _, s := range g.tracks {
@@ -233,6 +247,9 @@ func (a *API) cfNew(w http.ResponseWriter, r *http.Request, b roomAccess, id str
 	if helper != nil || in.Screen != "" {
 		kind = "audio"
 	}
+	if send {
+		w.Header().Set("X-Diagnostic-Kind", kind)
+	}
 	if (send && (in.Publication != "" || !singleMedia(in.SDP, in.Mid, "sendonly", kind))) || (!send && in.Publication == "") {
 		fail(w, 400, "Expected one authorized media track")
 		return
@@ -243,6 +260,23 @@ func (a *API) cfNew(w http.ResponseWriter, r *http.Request, b roomAccess, id str
 		return
 	}
 	defer t.operation.Unlock()
+	media := t.handle
+	if !send {
+		media = in.Publication
+	}
+	w.Header().Set("X-Diagnostic-Media", g.controlFor("diagnostic-media:"+media))
+	if t.audio {
+		w.Header().Set("X-Diagnostic-Kind", "audio")
+	} else {
+		w.Header().Set("X-Diagnostic-Kind", "video")
+	}
+	if helper != nil {
+		w.Header().Set("X-Session-Correlation", b.correlation)
+		a.diagnosticRoom(w, b.ref)
+		slog.Info("sfu_native_audio", "code", "offering", "session_correlation", b.correlation,
+			"room", g.controlFor("diagnostic-room:"+b.ref), "peer", id, "media", w.Header().Get("X-Diagnostic-Media"),
+			"request", diagnosticHeader(r, "X-Diagnostic-Request"))
+	}
 	// Complete an in-flight allocation even if the browser closes its HTTP request.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 16*time.Second)
 	defer cancel()
@@ -299,6 +333,14 @@ func (a *API) cfNew(w http.ResponseWriter, r *http.Request, b roomAccess, id str
 		roomAuthFailure(w, proof, reason, "Discord authorization required")
 		return
 	}
+	if helper != nil {
+		code := "accepted"
+		if closed {
+			code = "publication_failed"
+		}
+		slog.Info("sfu_native_audio", "code", code, "session_correlation", b.correlation,
+			"room", g.controlFor("diagnostic-room:"+b.ref), "peer", id, "media", w.Header().Get("X-Diagnostic-Media"))
+	}
 	if closed {
 		fail(w, 502, "Media negotiation ended")
 		return
@@ -306,7 +348,34 @@ func (a *API) cfNew(w http.ResponseWriter, r *http.Request, b roomAccess, id str
 	write(w, 200, map[string]string{"handle": t.handle, "sdp": desc})
 }
 func (a *API) cfSignal(w http.ResponseWriter, r *http.Request) {
+	op := r.PathValue("action")
+	if op == "telemetry" {
+		a.cfTelemetry(w, r)
+		return
+	}
 	b, id, status, reason := a.cfOwner(r)
+	response := &diagnosticResponse{ResponseWriter: w, status: 200}
+	w = response
+	switch op {
+	case "publish", "subscribe", "answer", "ready", "close", "state", "audio-status":
+		defer func() {
+			if (op == "state" && response.status < 400) || (b.correlation == "" && !anonymousSignalingLogs.Allow()) {
+				return
+			}
+			code := reason
+			if code == "" {
+				code = "ok"
+				if response.status >= 400 {
+					code = "signaling_failed"
+				}
+			}
+			slog.Info("sfu_signaling", "operation", op, "code", code, "status", response.status,
+				"session_correlation", b.correlation, "room", w.Header().Get("X-Diagnostic-Room"), "peer", id,
+				"media", w.Header().Get("X-Diagnostic-Media"), "request", diagnosticHeader(r, "X-Diagnostic-Request"),
+				"player", diagnosticHeader(r, "X-Diagnostic-Player"), "kind", w.Header().Get("X-Diagnostic-Kind"))
+		}()
+	}
+	a.diagnosticRoom(w, b.ref)
 	if b.correlation != "" {
 		w.Header().Set("X-Session-Correlation", b.correlation)
 	}
@@ -321,7 +390,6 @@ func (a *API) cfSignal(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Invalid media request")
 		return
 	}
-	op := r.PathValue("action")
 	g := a.prototype
 	switch op {
 	case "publish", "subscribe":
@@ -334,7 +402,7 @@ func (a *API) cfSignal(w http.ResponseWriter, r *http.Request) {
 	case "state":
 		a.cfState(w, r, b, id, in)
 		return
-	case "answer", "ready", "close":
+	case "answer", "ready", "close", "audio-status":
 	default:
 		http.NotFound(w, r)
 		return
@@ -345,6 +413,30 @@ func (a *API) cfSignal(w http.ResponseWriter, r *http.Request) {
 	if !owned || (t.closing && op != "close") {
 		g.mu.Unlock()
 		fail(w, 404, "Track unavailable")
+		return
+	}
+	media := t.handle
+	if t.publication != "" {
+		media = t.publication
+	}
+	kind := "video"
+	if t.audio {
+		kind = "audio"
+	}
+	w.Header().Set("X-Diagnostic-Kind", kind)
+	w.Header().Set("X-Diagnostic-Media", g.controlFor("diagnostic-media:"+media))
+	if op == "audio-status" {
+		if t.publication != "" || t.audio || !t.ready || !containsWord(audioStatuses, in.AudioStatus) {
+			g.mu.Unlock()
+			fail(w, 400, "Invalid audio status")
+			return
+		}
+		if t.audioStatus != in.AudioStatus {
+			t.audioStatus = in.AudioStatus
+			g.changedLocked()
+		}
+		g.mu.Unlock()
+		write(w, 200, struct{}{})
 		return
 	}
 	if op == "close" {
@@ -368,15 +460,16 @@ func (a *API) cfSignal(w http.ResponseWriter, r *http.Request) {
 	}
 	if op == "ready" && t.publication == "" && t.helper == "" {
 		t.ready = true
+		if t.audio {
+			if screen := g.tracks[t.screen]; screen != nil {
+				screen.audioStatus = "audio_published"
+			}
+		}
 		g.changedLocked()
 		t.seen = a.now()
 		g.mu.Unlock()
 		write(w, 200, struct{}{})
 		return
-	}
-	kind := "video"
-	if t.audio {
-		kind = "audio"
 	}
 	ok := op == "answer" && t.publication != "" && !t.answered && singleMedia(in.SDP, t.mid, "recvonly", kind)
 	g.mu.Unlock()

@@ -3,7 +3,7 @@
 const roomPage = /^\/r\/[A-Za-z0-9_-]{32}$/
 const authStart = /^\/api\/discord\/auth\/[A-Za-z0-9_-]{32}$/
 const callback = '/api/discord/callback'
-const control = /^\/api\/discord\/[A-Za-z0-9_-]{32}\/(?:join|media\/(?:state|publish|subscribe|answer|ready|close))$/
+const control = /^\/api\/discord\/[A-Za-z0-9_-]{32}\/(?:join|media\/(?:state|publish|subscribe|answer|ready|close|telemetry|audio-status))$/
 const helper = /^\/api\/native-audio\/(?:sessions|claim|[A-Za-z0-9_-]+\/(?:watch|lease|stop|publish|ready))$/
 
 const privateHeaders = {
@@ -16,9 +16,10 @@ function reject(status) {
   return new Response(null, { status, headers: privateHeaders })
 }
 
-function controllerUnavailable() {
-  console.warn(JSON.stringify({ event: 'player_proxy', reason: 'controller_unavailable', status: 503 }))
-  return Response.json({ reason: 'controller_unavailable' }, { status: 503, headers: privateHeaders })
+function controllerUnavailable(request) {
+  if (Math.random() < .05)
+    console.warn({ event: 'player_proxy', code: 'controller_unavailable', at: new Date().toISOString(), request, status: 503 })
+  return Response.json({ reason: 'controller_unavailable' }, { status: 503, headers: { ...privateHeaders, 'X-Diagnostic-Request': request } })
 }
 
 export default {
@@ -45,11 +46,18 @@ export default {
       return reject(404)
     }
     if (!completing && url.search) return reject(400)
-    if (!env.CONTROLLER) return controllerUnavailable()
+    const requestID = crypto.randomUUID()
+    const operation = login ? 'oauth_start' : completing ? 'oauth_callback' :
+      helper.test(path) ? 'native_' + path.split('/').at(-1) : path.split('/').at(-1)
+    if (operation === 'telemetry' && Number(request.headers.get('Content-Length')) > 16384) return reject(413)
+    if (!env.CONTROLLER) return controllerUnavailable(requestID)
     const headers = new Headers()
     for (const name of ['Content-Type', 'Origin', 'Authorization', 'X-Whiterun-Entry', 'X-Whiterun-Peer']) {
       if (request.headers.has(name)) headers.set(name, request.headers.get(name))
     }
+    headers.set('X-Diagnostic-Request', requestID)
+    const player = request.headers.get('X-Diagnostic-Player') ?? ''
+    if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(player)) headers.set('X-Diagnostic-Player', player)
     const cookies = (request.headers.get('Cookie') || '').split(';')
       .map(c => c.trim()).filter(c => /^__Host-wl-(?:login|session|room-[A-Za-z0-9_-]+)=/.test(c))
     if (cookies.length) headers.set('Cookie', cookies.join('; '))
@@ -70,13 +78,26 @@ export default {
         if (!valid || target.username || target.password || target.hash) return reject(502)
       }
       const output = new Headers(privateHeaders)
-      for (const name of ['Content-Type', 'Location', 'Retry-After', 'X-Session-Correlation']) {
+      output.set('X-Diagnostic-Request', requestID)
+      const safe = (name) => {
+        const value = result.headers.get(name) ?? ''
+        return /^[A-Za-z0-9_-]{22,43}$/.test(value) ? value : undefined
+      }
+      const session = safe('X-Session-Correlation')
+      const logOperation = !['state', 'telemetry', 'audio-status', 'native_watch', 'native_lease'].includes(operation)
+        || result.status >= 400 && operation !== 'telemetry'
+      if (logOperation && (session || Math.random() < .05)) {
+        console.log({ event: 'player_proxy', at: new Date().toISOString(), operation, request: requestID,
+          status: result.status, code: result.status >= 400 ? 'upstream_rejected' : 'ok', player: headers.get('X-Diagnostic-Player'),
+          session_correlation: session, room: safe('X-Diagnostic-Room'), media: safe('X-Diagnostic-Media') })
+      }
+      for (const name of ['Content-Type', 'Location', 'Retry-After', 'X-Session-Correlation', 'X-Diagnostic-Room', 'X-Diagnostic-Media']) {
         if (result.headers.has(name)) output.set(name, result.headers.get(name))
       }
       for (const cookie of result.headers.getSetCookie()) output.append('Set-Cookie', cookie)
       return new Response(result.body, { status: result.status, headers: output })
     } catch {
-      return controllerUnavailable()
+      return controllerUnavailable(requestID)
     }
   },
 }

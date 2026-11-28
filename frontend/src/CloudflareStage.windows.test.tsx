@@ -4,7 +4,7 @@ import CloudflareStage from './CloudflareStage'
 
 const opus = { mimeType: 'audio/opus', clockRate: 48000, channels: 2 }
 
-function publisher(surface: string, returnsAudio: boolean, audioStatus = 200, connectedAtAnswer = false, label = surface === 'window' ? 'Application Audio' : surface === 'monitor' ? 'System Audio' : 'Tab audio') {
+function publisher(surface: string, returnsAudio: boolean, audioStatus = 200, connectedAtAnswer = false, label = surface === 'window' ? 'Application Audio' : surface === 'monitor' ? 'System Audio' : 'Tab audio', userAgent = 'Chrome/154.0') {
   const video = { kind: 'video', readyState: 'live', contentHint: '',
     getConstraints: () => ({ cursor: 'always' }), applyConstraints: vi.fn().mockResolvedValue(undefined), getSettings: () => ({ displaySurface: surface }), stop: vi.fn() }
   const audio = { kind: 'audio', label, readyState: 'live', stop: vi.fn(), onended: () => {} }
@@ -14,7 +14,7 @@ function publisher(surface: string, returnsAudio: boolean, audioStatus = 200, co
   })
   const microphone = vi.fn()
   vi.stubGlobal('navigator', Object.create(navigator, {
-    platform: { value: 'Win32' }, mediaDevices: { value: { getDisplayMedia: capture, getUserMedia: microphone } },
+    platform: { value: 'Win32' }, userAgent: { value: userAgent }, mediaDevices: { value: { getDisplayMedia: capture, getUserMedia: microphone } },
   }))
   const videoCodecs = [{ mimeType: 'video/VP8' }, { mimeType: 'video/H264' }, { mimeType: 'video/rtx' }]
   vi.stubGlobal('RTCRtpSender', { getCapabilities: (kind: string) => ({ codecs: kind === 'video' ? videoCodecs : [opus, { mimeType: 'audio/PCMU' }] }) })
@@ -50,8 +50,10 @@ function publisher(surface: string, returnsAudio: boolean, audioStatus = 200, co
       case 'state': return new Promise<Response>(resolve => { replyToState = resolve })
       case 'publish':
         if (input.screen && audioStatus !== 200) return new Response(null, { status: audioStatus })
-        return Response.json({ handle: input.screen ? 'display-sound' : 'video', sdp: 'answer' })
+        return Response.json({ handle: input.screen ? 'display-sound' : 'video', sdp: 'answer' },
+          { headers: { 'X-Diagnostic-Media': 'M'.repeat(43) } })
       case 'ready':
+      case 'audio-status':
       case 'close': return Response.json({})
       default: throw new Error('Unexpected request: ' + path)
     }
@@ -79,23 +81,39 @@ function publisher(surface: string, returnsAudio: boolean, audioStatus = 200, co
   return { start, peers, audio, video, consent, requests, finishInitialPoll, capture, sender }
 }
 
-afterEach(() => { cleanup(); localStorage.removeItem('screenShare.displayAudio'); vi.unstubAllGlobals() })
+afterEach(() => { cleanup(); localStorage.removeItem('screenShare.displayAudio'); localStorage.removeItem('screenShare.quality'); vi.unstubAllGlobals() })
 
-it.each([60, 30, 15])('sets the %i FPS sender ceiling on the initial video offer', async fps => {
+it('defaults to Smooth and negotiates one video encoding at native capture and 60 FPS', async () => {
   const p = publisher('monitor', false)
   fireEvent.click(screen.getByRole('button', { name: 'Quality' }))
-  fireEvent.change(screen.getByLabelText('Publish FPS'), { target: { value: String(fps) } })
+  expect(screen.getByLabelText('Playback quality')).toHaveValue('smooth')
   await p.start(false)
-  expect(p.capture).toHaveBeenCalledWith(expect.objectContaining({ video: { frameRate: { ideal: fps, max: fps } } }))
+  expect(p.capture).toHaveBeenCalledWith(expect.objectContaining({ video: { frameRate: { ideal: 60, max: 60 } } }))
   expect(p.video.contentHint).toBe('')
   expect(p.peers[0].addTransceiver).toHaveBeenCalledWith(p.video,
-    { direction: 'sendonly', sendEncodings: [{ maxFramerate: fps }] })
+    { direction: 'sendonly', sendEncodings: [{ maxFramerate: 60 }] })
+})
+
+it('reports a scoped audio failure for the authenticated remote mixer after the screen is ready', async () => {
+  const p = publisher('window', true, 200, true, 'System Audio')
+  await p.start(true)
+  await waitFor(() => expect(p.requests).toContainEqual({
+    op: 'audio-status', handle: 'video', audioStatus: 'audio_scope_window',
+  }))
+  expect(p.peers).toHaveLength(1)
+})
+
+it('accepts a scoped tab track in Windows Edge', async () => {
+  const p = publisher('browser', true, 200, true, 'Tab audio', 'Chrome/154.0 Edg/154.0')
+  await p.start(true)
+  await screen.findByText('Tab audio connected. Waiting for audio signal.')
+  expect(p.peers[1].track).toBe(p.audio)
 })
 
 it('announces already-connected video and audio once across later connection notifications', async () => {
   const p = publisher('browser', true, 200, true)
   await p.start(true)
-  await screen.findByText('Sharing tab audio.')
+  await screen.findByText('Tab audio connected. Waiting for audio signal.')
   await act(async () => { p.peers[0].connect(); p.peers[1].connect() })
   expect(p.requests.filter(r => r.op === 'ready').map(r => r.handle)).toEqual(['video', 'display-sound'])
   expect(p.requests.filter(r => r.op === 'publish')).toHaveLength(2)
@@ -121,8 +139,8 @@ it('stops an unexpected audio track when consent was off', async () => {
 })
 
 it.each([
-  ['browser', 'Sharing tab audio.'], ['monitor', 'Sharing system audio, including sounds from other apps.'],
-  ['window', 'Sharing selected application audio.'],
+  ['browser', 'Tab audio connected. Waiting for audio signal.'], ['monitor', 'System audio (including sounds from other apps) connected. Waiting for audio signal.'],
+  ['window', 'Selected application audio connected. Waiting for audio signal.'],
 ])('publishes consented %s audio once the owned video is ready', async (surface, status) => {
   const p = publisher(surface, true)
   await p.start(true)
@@ -183,31 +201,25 @@ it.each(['System Audio', '', 'Unknown'])('discards a window track with unverifie
   expect(screen.getByRole('status')).toHaveTextContent(/did not identify application-only audio/i)
 })
 
-it.each(['motion', 'detail'])('applies the selected %s preference before encoding', async content => {
+it('restores a saved profile and changes quality without a new track, encoder ceiling or negotiation', async () => {
+  localStorage.setItem('screenShare.quality', 'high')
   const p = publisher('monitor', false)
   fireEvent.click(screen.getByRole('button', { name: 'Quality' }))
-  fireEvent.change(screen.getByLabelText('Content preference'), { target: { value: content } })
-  await p.start(false)
-  expect(p.video.contentHint).toBe(content)
-})
-
-it('changes capture cadence in place and accepts a sender-only ceiling if the source declines', async () => {
-  const p = publisher('monitor', false)
-  fireEvent.click(screen.getByRole('button', { name: 'Quality' }))
+  expect(screen.getByLabelText('Playback quality')).toHaveValue('high')
   fireEvent.change(screen.getByLabelText('Video codec'), { target: { value: 'H264' } })
   await p.start(false)
+  expect(p.video.contentHint).toBe('detail')
   expect(p.peers[0].setCodecPreferences).toHaveBeenCalledExactlyOnceWith([
     { mimeType: 'video/H264' }, { mimeType: 'video/VP8' }, { mimeType: 'video/rtx' },
   ])
   expect(screen.getByLabelText('Video codec')).toBeDisabled()
-  for (const fps of [30, 15]) {
-    if (fps === 15) p.video.applyConstraints.mockRejectedValueOnce(new Error('Unsupported constraint'))
-    fireEvent.change(screen.getByLabelText('Publish FPS'), { target: { value: String(fps) } })
-    await waitFor(() => expect(screen.getByLabelText('Publish FPS')).toHaveValue(String(fps)))
-    expect(p.video.applyConstraints).toHaveBeenLastCalledWith({ cursor: 'always', frameRate: { ideal: fps, max: fps } })
-    expect(p.sender.setParameters).toHaveBeenLastCalledWith({ encodings: [{ scaleResolutionDownBy: 1, maxFramerate: fps }] })
-  }
+  fireEvent.change(screen.getByLabelText('Playback quality'), { target: { value: 'balanced' } })
+  await waitFor(() => expect(p.video.contentHint).toBe(''))
+  expect(localStorage.getItem('screenShare.quality')).toBe('balanced')
+  expect(p.sender.setParameters).not.toHaveBeenCalled()
+  expect(p.video.applyConstraints).not.toHaveBeenCalled()
+  expect(p.peers[0].setCodecPreferences).toHaveBeenCalledOnce()
+  expect(p.peers[0].addTransceiver).toHaveBeenCalledOnce()
   expect(p.peers).toHaveLength(1)
   expect(p.capture).toHaveBeenCalledOnce()
-  expect(p.peers[0].addTransceiver).toHaveBeenCalledOnce()
 })

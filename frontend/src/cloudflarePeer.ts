@@ -117,7 +117,7 @@ export async function publish(
       codec => codec.mimeType.toLowerCase() === 'audio/opus' && codec.clockRate === 48000 && codec.channels === 2,
     )
     if (!opus?.length) throw new Error('Opus screen audio unavailable')
-    tx.setCodecPreferences(opus)
+    tx.setCodecPreferences?.(opus)
   }
   const sdp = await screenOfferSDP(pc, cancel)
   cancel?.throwIfAborted()
@@ -142,7 +142,7 @@ export async function subscribe(
       (c) => c.mimeType.toLowerCase() === 'audio/opus',
     )
     if (!opus?.length) throw new Error('Opus playback unavailable')
-    receiver.setCodecPreferences(opus)
+    receiver.setCodecPreferences?.(opus)
   }
   const answer = await pc.createAnswer()
   if (receiver && answer.sdp) {

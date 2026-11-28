@@ -42,12 +42,12 @@ it('offers the same Linux chooser in a hosted LiveKit room with an owned screen'
   expect(fetch.mock.calls.map(([path]) => path)).toEqual([desktop + '/sources'])
 })
 
-function publisher(mode: string, available: boolean) {
+function publisher(mode: string, available: boolean, userAgent = '') {
   vi.stubEnv('VITE_NATIVE_AUDIO_MODE', mode)
   vi.stubGlobal('RTCPeerConnection', FakePeer)
   const track = { kind: 'video', stop: vi.fn() }
   const getDisplayMedia = vi.fn().mockResolvedValue({ getVideoTracks: () => [track], getTracks: () => [track] })
-  vi.stubGlobal('navigator', { platform: 'Linux x86_64', mediaDevices: { getDisplayMedia } })
+  vi.stubGlobal('navigator', { platform: 'Linux x86_64', userAgent, mediaDevices: { getDisplayMedia } })
   vi.mocked(publish).mockImplementation(async (peer, _track, signal) => {
     const publication = await signal('publish', {})
     Object.assign(peer, { connectionState: 'connected' })
@@ -82,6 +82,14 @@ function publisher(mode: string, available: boolean) {
   render(<CloudflareStage canPublish channel="test" identity="publisher" control="owner" onExpired={vi.fn()} onDenied={vi.fn()} />)
   return { fetch, paths, getDisplayMedia, watch: () => watch, started: (started = true) => acknowledge(Response.json({ started })) }
 }
+
+it('explains Firefox native capture support separately from a Linux launcher failure', async () => {
+  publisher('pair', false, 'Firefox/157.0')
+  fireEvent.click(screen.getByRole('button', { name: 'Share my screen' }))
+  await screen.findByText(/Firefox screen sharing does not supply native browser audio/)
+  fireEvent.click(screen.getByRole('button', { name: 'Audio' }))
+  expect(await screen.findByText(/Desktop launcher unavailable/)).toBeVisible()
+})
 
 it.each([
   { mode: 'pair', end: 'watch loss' },
@@ -222,14 +230,15 @@ it('renders independent audio before video ontrack and without publisher metadat
     return publication
   })
   const fetch = vi.fn().mockResolvedValueOnce(Response.json({
-    publications: ['screen', 'silent', 'retrying'], audio: { screen: 'sound', retrying: 'unreachable-audio' }, owned: [],
+    publications: ['screen', 'silent', 'retrying'], audio: { screen: 'sound', retrying: 'unreachable-audio' },
+    audioStatus: { silent: 'audio_scope_window' }, owned: [],
   })).mockResolvedValueOnce(Response.json({ publications: [], owned: [], audio: { screen: 'sound' },
     publishers: { screen: 'p1' }, participants: [{ key: 'p1', name: 'Alice', sharing: true }] }))
   vi.stubGlobal('fetch', fetch)
   render(<CloudflareStage canPublish={false} channel="test" identity="viewer" control="" onExpired={vi.fn()} onDenied={vi.fn()} />)
   await act(() => vi.advanceTimersByTimeAsync(0))
   fireEvent.click(screen.getByRole('button', { name: 'Audio' }))
-  expect(screen.getByText(/Video only\. No audio published/)).toBeVisible()
+  expect(screen.getByText(/did not identify application-only audio/)).toBeVisible()
   expect(screen.getByText(/Audio unavailable\. Retrying subscription/)).toBeVisible()
   const slider = screen.getByRole('slider', { name: 'Screen 1 audio volume' })
   const audio = screen.getByLabelText<HTMLAudioElement>('Screen 1 audio playback')

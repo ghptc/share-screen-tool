@@ -1,5 +1,5 @@
 import { expect, test, vi } from 'vitest'
-import { applyVideoTarget, nativeTarget, observeScreenActivity, resolutions } from './videoQuality'
+import { applyVideoTarget, nativeTarget, resolutions } from './videoQuality'
 
 test('native defaults and sender changes preserve original layers without upscaling', async () => {
   const layers = [{ scaleResolutionDownBy: 4 }, {scaleResolutionDownBy: 1}]
@@ -25,66 +25,10 @@ test('switches the live content preference without replacing the track or changi
   }
 })
 
-test('automatic content detection uses sustained sparse input and releases detail on motion or congestion', async () => {
-  vi.useFakeTimers()
-  const track = { contentHint: '' }
-  let frames = 0, timestamp = 0, increment = 2, limitation = 'none'
-  const sender = { track, getStats: vi.fn(async () => {
-    frames += increment
-    timestamp += 2000
-    return new Map([
-      ['source', { id: 'source', type: 'media-source', frames, timestamp }],
-      ['rtp', { id: 'rtp', type: 'outbound-rtp', kind: 'video', mediaSourceId: 'source', qualityLimitationReason: limitation, timestamp }],
-    ])
-  }) }
-  const stop = observeScreenActivity(sender as unknown as RTCRtpSender)!
-  try {
-    await vi.advanceTimersByTimeAsync(2000)
-    expect(track.contentHint).toBe('')
-    await vi.advanceTimersByTimeAsync(2000)
-    expect(track.contentHint).toBe('detail')
-    increment = 120
-    await vi.advanceTimersByTimeAsync(2000)
-    expect(track.contentHint).toBe('')
-    increment = 2
-    limitation = 'cpu'
-    await vi.advanceTimersByTimeAsync(6000)
-    expect(track.contentHint).toBe('')
-  } finally { stop(); vi.useRealTimers() }
-})
-
 test('a profile-only change leaves native sender layers and rate control alone', async () => {
   const sender = { track: { contentHint: '' }, getParameters: () => ({ encodings: [{ maxFramerate: 60 }] }),
     setParameters: vi.fn() }
   await applyVideoTarget(sender as unknown as RTCRtpSender, {}, { ...nativeTarget, content: 'motion' })
   expect(sender.track.contentHint).toBe('motion')
   expect(sender.setParameters).not.toHaveBeenCalled()
-})
-
-test('sustained moving input selects motion despite CPU pressure and holds across borderline samples', async () => {
-  vi.useFakeTimers()
-  let frames = 0, time = 0, rate = 26
-  const track = { contentHint: '' }
-  const sender = { track, getStats: vi.fn(async () => {
-    frames += rate * 2
-    time += 2000
-    return new Map([
-      ['src', { id: 'src', type: 'media-source', frames, timestamp: time }],
-      ['out', { id: 'out', type: 'outbound-rtp', kind: 'video', mediaSourceId: 'src', timestamp: time,
-        framesEncoded: time / 200, qualityLimitationReason: 'cpu' }],
-    ])
-  }) }
-  const stop = observeScreenActivity(sender as unknown as RTCRtpSender)!
-  try {
-    await vi.advanceTimersByTimeAsync(4000)
-    expect(track.contentHint).toBe('')
-    await vi.advanceTimersByTimeAsync(2000)
-    expect(track.contentHint).toBe('motion')
-    rate = 19
-    await vi.advanceTimersByTimeAsync(6000)
-    expect(track.contentHint).toBe('motion')
-    rate = 2
-    await vi.advanceTimersByTimeAsync(6000)
-    expect(track.contentHint).toBe('')
-  } finally { stop(); vi.useRealTimers() }
 })

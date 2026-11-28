@@ -18,8 +18,8 @@ async function startApplication(source: string, code: string, signal: AbortSigna
   if ((await response.json())?.started !== true) throw new Error('Desktop launcher did not confirm startup')
 }
 
-export default function HostedAudio({ screen, control, open, status }: {
-  screen: string; control: string; open: boolean; status?: string
+export default function HostedAudio({ screen, control, open, status, onDiagnostic }: {
+  screen: string; control: string; open: boolean; status?: string; onDiagnostic?: (code: string) => void
 }) {
   const desktopLinux = location.protocol === 'https:' && /^Linux/i.test(navigator.platform) && !/Android|CrOS/.test(navigator.userAgent)
   const [sources, setSources] = useState<Source[]>([])
@@ -45,15 +45,19 @@ export default function HostedAudio({ screen, control, open, status }: {
           throw new Error('Invalid desktop source list')
         if (!request.signal.aborted) {
           setSources(items)
+          onDiagnostic?.('audio_helper_pending')
           setDiscovery(items.length ? '' : 'No eligible applications found.')
         }
       } catch {
-        if (!request.signal.aborted) setDiscovery('Desktop launcher unavailable. Retry or pair manually.')
+        if (!request.signal.aborted) {
+          onDiagnostic?.('audio_helper_unavailable')
+          setDiscovery('Desktop launcher unavailable. Retry or pair manually.')
+        }
       }
     }
     void discover()
     return () => request.abort()
-  }, [desktopLinux, control, open, manual, busy, refresh])
+  }, [desktopLinux, control, open, manual, busy, refresh, onDiagnostic])
 
   useEffect(() => {
     setPhase('')
@@ -75,7 +79,7 @@ export default function HostedAudio({ screen, control, open, status }: {
     setPhase('Connecting…')
     let stopped = 'Stopped'
     try {
-      await publishGameAudio(screen, selected, control, attempt.signal, () => setPhase('Sharing audio'), setPhase, startApplication)
+      await publishGameAudio(screen, selected, control, attempt.signal, () => { setPhase('Sharing audio'); onDiagnostic?.('audio_published') }, setPhase, startApplication)
     } catch {
       if (!attempt.signal.aborted) stopped = 'Stopped. Check the selected application and try again.'
     } finally {
@@ -83,13 +87,14 @@ export default function HostedAudio({ screen, control, open, status }: {
         capture.current = null
         setBusy(false)
         setPhase(stopped)
+        onDiagnostic?.(attempt.signal.aborted ? 'audio_ended' : 'audio_helper_failed')
       }
     }
   }
 
   if (!control) return null
   if (manual || !desktopLinux) return <>
-    <NativeAudio screen={screen} control={control} status={status} />
+    <NativeAudio screen={screen} control={control} status={status} onDiagnostic={onDiagnostic} />
     {desktopLinux && <button onClick={() => setManual(false)}>Use desktop launcher</button>}
   </>
   return <section className="source-picker" aria-label="Application audio">

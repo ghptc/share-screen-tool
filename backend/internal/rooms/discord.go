@@ -3,6 +3,7 @@ package rooms
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ const discordTTL = 45 * time.Second
 type roomAccess struct {
 	proofMu                             *sync.Mutex
 	mediaRequests                       *rate.Limiter
+	diagnosticRequests                  *rate.Limiter
 	controlHash                         [32]byte
 	session, ref, user, epoch, name     string
 	displayName, avatar, participantKey string
@@ -99,7 +101,7 @@ func (d *channelAccess) canPublish(user string) bool {
 	return d.c.PilotUsers == nil || d.c.PilotUsers[user]
 }
 
-func (d *channelAccess) epoch(ctx context.Context, ref, user string) (string, int, string) {
+func (d *channelAccess) epoch(ctx context.Context, ref, user string, trace string) (string, int, string) {
 	ch, ok := d.c.Dir.Lookup(ref)
 	if !ok || d.c.Blocked[user] {
 		return "", http.StatusForbidden, "room_denied"
@@ -114,6 +116,9 @@ func (d *channelAccess) epoch(ctx context.Context, ref, user string) (string, in
 	req.Header["Idempotency-Key"] = []string{}
 	req.Header.Set("Authorization", "Bearer "+d.c.VoiceKey)
 	req.Header.Set("Content-Type", "application/json")
+	if trace != "" {
+		req.Header.Set("X-Voice-Correlation", trace)
+	}
 	res, err := d.client.Do(req)
 	if err != nil {
 		return "", http.StatusServiceUnavailable, "voice_unavailable"
@@ -190,11 +195,23 @@ func (a *API) discordJoin(w http.ResponseWriter, r *http.Request) {
 				roomAuthFailure(w, status, reason, "Discord voice authorization required")
 				return
 			}
-			a.cfJoined(w, s, peer, a.prototype.controlFor(peer))
+			a.cfJoined(w, r, s, peer, a.prototype.controlFor(peer), input.ResumePeer != "")
 			return
 		}
 	}
-	epoch, status, reason := d.epoch(r.Context(), ref, s.User)
+	trace := ""
+	if a.prototype != nil {
+		trace = rand.Text()
+	}
+	epoch, status, reason := d.epoch(r.Context(), ref, s.User, trace)
+	if trace != "" {
+		code := reason
+		if code == "" {
+			code = "verified"
+		}
+		slog.Info("room_voice_proof", "code", code, "status", status, "voice_correlation", trace,
+			"session_correlation", s.Correlation, "room", a.prototype.controlFor("diagnostic-room:"+ref))
+	}
 	if status != 200 {
 		roomAuthFailure(w, status, reason, "Connect to this Discord voice channel to watch")
 		return
@@ -225,7 +242,7 @@ func (a *API) discordJoin(w http.ResponseWriter, r *http.Request) {
 		for peer, previous := range d.active {
 			if previous.session == s.ID && previous.ref == ref && previous.entry == entry {
 				d.mu.Unlock()
-				a.cfJoined(w, s, peer, a.prototype.controlFor(peer))
+				a.cfJoined(w, r, s, peer, a.prototype.controlFor(peer), input.ResumePeer != "")
 				return
 			}
 		}
@@ -238,8 +255,8 @@ func (a *API) discordJoin(w http.ResponseWriter, r *http.Request) {
 	access := roomAccess{proofMu: new(sync.Mutex), controlHash: sha256.Sum256([]byte(control)), session: s.ID, ref: ref, user: s.User, epoch: epoch, name: "Screen " + randomID(3), until: s.Until}
 	if a.prototype != nil {
 		access.mediaRequests = rate.NewLimiter(5, 20)
+		access.diagnosticRequests = rate.NewLimiter(rate.Every(8*time.Second), 3)
 		access.correlation = s.Correlation
-		slog.Info("room_access", "session_correlation", s.Correlation, "reason", "room_admitted", "status", 200)
 		access.entry = entry
 		access.displayName, access.avatar = s.DisplayName, s.Avatar
 		access.participantKey = a.prototype.controlFor("roster:" + ref + ":" + s.User)
@@ -254,7 +271,7 @@ func (a *API) discordJoin(w http.ResponseWriter, r *http.Request) {
 		a.prototype.mu.Lock()
 		a.prototype.changedLocked()
 		a.prototype.mu.Unlock()
-		a.cfJoined(w, s, identity, control)
+		a.cfJoined(w, r, s, identity, control, false)
 		return
 	}
 	write(w, 200, map[string]any{"token": "session", "identity": identity, "roomId": room, "serverUrl": d.c.Origin + "/api/discord/signal/" + identity, "canPublish": true, "nativeAudioControl": control})
@@ -288,8 +305,16 @@ func roomAuthFailure(w http.ResponseWriter, status int, reason, message string) 
 	write(w, status, map[string]string{"error": message, "reason": reason})
 }
 
-func (a *API) cfJoined(w http.ResponseWriter, s discord.Session, id, control string) {
+func (a *API) cfJoined(w http.ResponseWriter, r *http.Request, s discord.Session, id, control string, renewed bool) {
 	w.Header().Set("X-Session-Correlation", s.Correlation)
+	a.diagnosticRoom(w, s.Room)
+	code := "room_admitted"
+	if renewed {
+		code = "room_renewed"
+	}
+	slog.Info("room_access", "session_correlation", s.Correlation, "code", code, "status", 200,
+		"room", w.Header().Get("X-Diagnostic-Room"), "peer", id, "request", diagnosticHeader(r, "X-Diagnostic-Request"),
+		"player", diagnosticHeader(r, "X-Diagnostic-Player"))
 	a.discord.oauth.WriteRoomCookie(w, s)
 	write(w, 200, map[string]any{"transport": "cloudflare-prototype", "canPublish": a.discord.canPublish(s.User), "identity": id, "nativeAudioControl": control, "expiresAt": s.Until, "serverTime": a.now()})
 }
@@ -395,7 +420,7 @@ func (a *API) checkDiscord(ctx context.Context, room, id string) (roomAccess, in
 	reason := "session_missing"
 	confirmedDeparture := false
 	if session, ok := d.oauth.Session(b.session); ok {
-		epoch, proof, voiceReason := d.epoch(ctx, b.ref, b.user)
+		epoch, proof, voiceReason := d.epoch(ctx, b.ref, b.user, "")
 		status = proof
 		reason = voiceReason
 		if proof == 200 && epoch != b.epoch {
@@ -427,7 +452,7 @@ func (a *API) checkDiscord(ctx context.Context, room, id string) (roomAccess, in
 	if status == 200 {
 		if a.prototype != nil {
 			if b.voiceChecked.IsZero() {
-				slog.Info("room_access", "session_correlation", b.correlation, "reason", "proof_restored", "status", 200)
+				slog.Info("room_access", "session_correlation", b.correlation, "code", "proof_restored", "status", 200, "peer", id)
 			}
 			b.voiceChecked = a.now()
 			d.active[id] = b
@@ -463,7 +488,7 @@ func (a *API) checkDiscord(ctx context.Context, room, id string) (roomAccess, in
 	}
 	d.mu.Unlock()
 	if a.prototype != nil {
-		slog.Info("room_access", "session_correlation", b.correlation, "reason", reason, "status", status)
+		slog.Info("room_access", "session_correlation", b.correlation, "code", reason, "status", status, "peer", id)
 	}
 	for peer, grant := range affected {
 		a.endDiscordMedia(room, peer, grant, suspended)

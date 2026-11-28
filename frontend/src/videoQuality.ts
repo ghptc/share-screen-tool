@@ -1,5 +1,3 @@
-import { measureMedia, sampleReport, type StatsSample } from './mediaStats'
-
 export type VideoTarget = { fps: number; height: number; content?: '' | 'detail' | 'motion' }
 export const nativeTarget: VideoTarget = { fps: 60, height: 0 }
 
@@ -31,45 +29,4 @@ export async function applyVideoTarget(sender: RTCRtpSender, settings: MediaTrac
   if (changed) await sender.setParameters(parameters)
   if (target.content !== undefined && sender.track && 'contentHint' in sender.track)
     sender.track.contentHint = target.content
-}
-
-// Reuse the Quality panel's source counters. A slow encoder or congested
-// network can also lower output FPS, so never infer an idle desktop from it.
-export function observeScreenActivity(sender: RTCRtpSender) {
-  const track = sender.track
-  if (!track || !('contentHint' in track) || !sender.getStats) return
-  let active = true
-  let timer: ReturnType<typeof setTimeout>
-  let previous: StatsSample | undefined
-  let quietSamples = 0
-  let movingSamples = 0
-  async function poll() {
-    try {
-      const sample = sampleReport(await sender.getStats())
-      if (!active || !track || sender.track !== track) return
-      const { captureFps, limitation } = measureMedia(sample, previous, true)
-      previous = sample
-      // Classify measured input, even when the encoder cannot keep up. Separate
-      // entry and exit thresholds keep a borderline cadence from flipping profiles.
-      const quiet = captureFps !== undefined && captureFps <= 3 && limitation === 'none'
-      quietSamples = quiet ? quietSamples + 1 : 0
-      movingSamples = captureFps !== undefined && captureFps >= 24 ? movingSamples + 1 : 0
-      let hint = track.contentHint
-      if (quietSamples >= 2) hint = 'detail'
-      else if (movingSamples >= 3) hint = 'motion'
-      else if (captureFps === undefined ||
-        (hint === 'detail' && (captureFps > 6 || limitation !== 'none')) ||
-        (hint === 'motion' && captureFps < 15)) hint = ''
-      if (track.contentHint !== hint) track.contentHint = hint
-    } catch {
-      previous = undefined
-      movingSamples = 0
-      quietSamples = 0
-      if (active && track) track.contentHint = ''
-    } finally {
-      if (active) timer = setTimeout(() => void poll(), 2000)
-    }
-  }
-  void poll()
-  return () => { active = false; clearTimeout(timer) }
 }

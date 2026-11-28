@@ -176,3 +176,24 @@ test('forwards controller correlation and machine-readable denial without trusti
   assert.equal(requests[0].headers.get('X-Session-Correlation'), null)
   assert.equal((await response.json()).reason, 'authorization_denied')
 })
+
+test('telemetry is write-only, same-origin and strips untrusted correlations before the private controller', async () => {
+  requests = []
+  const path = api + ref + '/media/telemetry'
+  const player = '6059100c-ba68-4384-9272-631f872ff66e'
+  const opts = { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json',
+    'X-Diagnostic-Player': player, 'X-Diagnostic-Room': 'fake-room', 'X-Diagnostic-Request': 'fake-request',
+    Cookie: '__Host-wl-session=test' }, body: '{}' }
+  assert.equal((await get(path)).status, 405)
+  assert.equal((await get(path, { ...opts, headers: { ...opts.headers, Origin: 'https://other.test' } })).status, 403)
+  assert.equal(requests.length, 0)
+  result = () => new Response(null, { status: 429 })
+  const response = await get(path, opts)
+  assert.equal(response.status, 429)
+  const upstream = requests[0].headers
+  assert.equal(upstream.get('x-diagnostic-player'), player)
+  assert.equal(upstream.get('x-diagnostic-room'), null)
+  assert.match(upstream.get('x-diagnostic-request'), /^[0-9a-f-]{36}$/)
+  assert.equal(response.headers.get('x-diagnostic-request'), upstream.get('x-diagnostic-request'))
+  assert.match(response.headers.get('cache-control'), /no-store/)
+})

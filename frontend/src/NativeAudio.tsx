@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import { audioPhaseReader } from './gameAudioSession'
 
-export default function NativeAudio({ control, screen, status }: { control?: string; screen?: string; status?: string }) {
+export default function NativeAudio({ control, screen, status, onDiagnostic }: { control?: string; screen?: string; status?: string; onDiagnostic?: (code: string) => void }) {
   const [session, setSession] = useState('')
   const [pair, setPair] = useState('')
   const [watchReady, setWatchReady] = useState(false)
@@ -34,7 +34,10 @@ export default function NativeAudio({ control, screen, status }: { control?: str
         if (!response.ok || !response.body) throw new Error('Could not connect to the native audio session.')
         const reader = response.body.getReader()
         try {
-          const readPhase = audioPhaseReader(setPhase)
+          const readPhase = audioPhaseReader(text => {
+            setPhase(text)
+            if (text === 'Sharing audio') onDiagnostic?.('audio_published')
+          })
           for (;;) {
             const chunk = await reader.read()
             if (chunk.done || controller.signal.aborted) break
@@ -44,6 +47,7 @@ export default function NativeAudio({ control, screen, status }: { control?: str
         } finally { reader.releaseLock() }
       } catch { /* A broken owner connection also ends capture at the backend. */ }
       if (!controller.signal.aborted) {
+        onDiagnostic?.('audio_helper_failed')
         setSession(''); setPair(''); setWatchReady(false)
         setError('Native audio session ended. Pair again to share application audio.')
       }
@@ -51,7 +55,7 @@ export default function NativeAudio({ control, screen, status }: { control?: str
     void watch()
     window.addEventListener('pagehide', stopSession)
     return () => { window.removeEventListener('pagehide', stopSession); stopSession() }
-  }, [session, control])
+  }, [session, control, onDiagnostic])
   useEffect(() => { if (!screen) { setSession(''); setPair('') } }, [screen])
 
   async function start() {
@@ -63,13 +67,19 @@ export default function NativeAudio({ control, screen, status }: { control?: str
         void request(`${result.session}/stop`, {}).catch(() => {})
         return
       }
+      onDiagnostic?.('audio_helper_pending')
       setWatchReady(false); setPhase(''); setSession(result.session)
       setPair(JSON.stringify({ apiUrl: `${location.origin}/api`, code: result.code }))
-    } catch (cause) { if (mounted.current) setError(cause instanceof Error ? cause.message : 'Native audio unavailable') }
+    } catch (cause) {
+      if (mounted.current) {
+        onDiagnostic?.('audio_helper_failed')
+        setError(cause instanceof Error ? cause.message : 'Native audio unavailable')
+      }
+    }
     finally { if (mounted.current) setPending(false) }
   }
   async function stop() {
-    try { await request(`${session}/stop`, {}); setSession(''); setPair('') }
+    try { await request(`${session}/stop`, {}); setSession(''); setPair(''); onDiagnostic?.('audio_ended') }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not stop native audio') }
   }
   async function copyPairingCode() {

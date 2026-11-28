@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ConnectionState, Room, RoomEvent } from 'livekit-client'
 import CloudflareStage from './CloudflareStage'
 import InvitationRooms from './InvitationRooms'
 import ScreenSharing from './ScreenSharing'
 import type { JoinResult } from './Rooms'
 import { endRoomEntry, rememberDeadline, roomEntry } from './roomEntry'
+import { createSessionDiagnostics, responseCorrelation } from './sessionDiagnostics'
 import './player.css'
 
 function Player({ channel }: {channel?: string}) {
+  const diagnostics = useMemo(() => channel ? createSessionDiagnostics() : undefined, [channel])
   const [session, setSession] = useState<{ room: Room; credentials: JoinResult } | null>(null)
   const [prototypePeer, setPrototypePeer] = useState<{identity: string; control: string; canPublish: boolean} | null>(null)
   const [state, setState] = useState('Connecting')
@@ -16,6 +18,7 @@ function Player({ channel }: {channel?: string}) {
   const expireCurrent = useRef<() => void>(() => {})
   const [attempt, setAttempt] = useState(0)
   const denyRoom = useCallback((reason: string) => {
+    diagnostics?.record('auth', 'denied')
     const login = reason === 'identity_revoked' || reason === 'session_missing'
     setSignIn(login)
     setPrototypePeer(null)
@@ -24,7 +27,7 @@ function Player({ channel }: {channel?: string}) {
     else if (['voice_absent', 'voice_channel_changed', 'voice_epoch_changed'].includes(reason))
       setError('Voice membership ended. Join the associated Discord voice channel to request fresh access.')
     else setError('Access to this Discord room was denied.')
-  }, [])
+  }, [diagnostics])
   useEffect(() => {
     const controller = new AbortController()
     let entry = channel ? roomEntry(channel) : undefined
@@ -33,6 +36,7 @@ function Player({ channel }: {channel?: string}) {
     function expire() {
       if (ended) return
       ended = true
+      diagnostics?.record('auth', 'expired')
       if (entry) endRoomEntry(entry)
       controller.abort()
       window.clearTimeout(timer)
@@ -70,6 +74,7 @@ function Player({ channel }: {channel?: string}) {
       if (controller.signal.aborted) return
       window.clearTimeout(timer)
       setState('Reconnecting')
+      if (failures === 0) diagnostics?.record('player', 'disconnected')
       timer = window.setTimeout(join, Math.min(15000, 800 * 2 ** Math.min(failures++, 5)))
     }
     async function join() {
@@ -80,12 +85,15 @@ function Player({ channel }: {channel?: string}) {
         const requestedAt = Date.now()
         const response = await fetch(channel ? '/api/discord/'+channel+'/join' : '/player/join', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...(entry && { 'X-Whiterun-Entry': entry.key }) },
+          headers: { 'Content-Type': 'application/json', ...(entry && { 'X-Whiterun-Entry': entry.key }),
+            ...(diagnostics && { 'X-Diagnostic-Player': diagnostics.player }) },
           body: '{}',
           cache: 'no-store', credentials: 'same-origin',
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
         })
         if (controller.signal.aborted || checkDeadline()) return
+        diagnostics?.identify(response.headers)
+        diagnostics?.record('auth', 'join', { ...responseCorrelation(response.headers), metrics: { status: response.status } })
         if (entry && response.status === 410) { expire(); return }
         if (entry?.deadline && response.status === 401) {
           denyRoom('session_missing')
@@ -113,7 +121,12 @@ function Player({ channel }: {channel?: string}) {
           entry = granted
           if (checkDeadline()) return
           expiryTimer = window.setTimeout(expire, granted.deadline - Date.now())
-          setPrototypePeer({identity:credentials.identity,control:credentials.nativeAudioControl ?? '',canPublish:credentials.canPublish === true})
+          if (failures) diagnostics?.record('player', 'recovered')
+          setPrototypePeer({
+            identity: credentials.identity,
+            control: credentials.nativeAudioControl ?? '',
+            canPublish: credentials.canPublish === true,
+          })
           setState('Connected')
           return
         }
@@ -150,7 +163,7 @@ function Player({ channel }: {channel?: string}) {
       window.clearTimeout(expiryTimer)
       disposeRoom()
     }
-  }, [attempt, channel, denyRoom])
+  }, [attempt, channel, denyRoom, diagnostics])
   return (
     <main className="player" aria-label="Screen Share player">
       <header className="player-header">
@@ -164,6 +177,7 @@ function Player({ channel }: {channel?: string}) {
           key={prototypePeer.identity}
           channel={channel}
           identity={prototypePeer.identity}
+          sessionDiagnostics={diagnostics}
           control={prototypePeer.control}
           canPublish={prototypePeer.canPublish}
           onExpired={() => expireCurrent.current()}
@@ -182,6 +196,8 @@ function Player({ channel }: {channel?: string}) {
           <span className="standby-screen" aria-hidden="true" />
           <h2>{state === 'Expired' ? 'Session expired' : error ? 'Player unavailable' : state === 'Reconnecting' ? 'Reconnecting…' : 'Connecting…'}</h2>
           {error && state !== 'Expired' && <p role="alert">{error}</p>}
+          {diagnostics && ['Unavailable', 'Expired', 'Reconnecting'].includes(state) &&
+            <button onClick={() => diagnostics.export()}>Export incident diagnostics</button>}
           {channel && (state === 'Expired' || signIn) ? (
             <a href={'/api/discord/auth/' + channel}>Sign in with Discord</a>
           ) : state !== 'Expired' && (error || state === 'Reconnecting') && (
